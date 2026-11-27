@@ -88,19 +88,21 @@ class LocalDatabaseServer:
             return False
 
     def _our_datadir_running(self) -> bool:
-        """有沒有 mariadbd 已經在用我們的資料夾（避免開第二份把資料弄壞）。"""
-        try:
-            if os.name == "nt":
-                out = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command",
-                     "Get-CimInstance Win32_Process -Filter \"Name='mariadbd.exe'\" | % { $_.CommandLine }"],
-                    capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW,
-                    encoding="utf-8", errors="replace").stdout
-            else:
-                out = subprocess.run(["ps", "-Ao", "command"], capture_output=True, text=True, timeout=10).stdout
-        except Exception:
-            return False
-        return os.path.normcase(self.ini_path) in os.path.normcase(out)
+        """有沒有 mariadbd 已經在用我們的資料夾（避免開第二份把資料弄壞）。
+        看資料夾裡 MariaDB 自己寫的 pid 檔：對應的程式還活著、而且是 mariadbd，就是在用。
+        （以前用 PowerShell 查程序列表，忙碌時逾時會被當成「沒在用」，結果在別的連接埠又開了一份。）"""
+        return bool(datadir_server_pids(self.st.datadir))
+
+    def _wait_datadir_free(self, seconds):
+        """上一次的資料庫還在關閉中 → 等它結束。回傳 True＝資料夾已經沒人用。"""
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            if not self._our_datadir_running():
+                return True
+            if listening(self.st.host, self.st.port) and self._can_login():
+                return False                 # 其實可以用（剛啟動完成）
+            time.sleep(1)
+        return not self._our_datadir_running()
 
     def start(self, timeout=40):
         if not self.st.mariadb_bin:
@@ -108,8 +110,16 @@ class LocalDatabaseServer:
         if listening(self.st.host, self.st.port):
             if self._can_login():
                 return                      # 已經在跑（另一個視窗或上次沒關乾淨）
-            if self._our_datadir_running():
-                raise RuntimeError("專案彙整資料庫已在執行中，但無法登入。請關閉所有專案彙整視窗後再開一次。")
+        if self._our_datadir_running():
+            # 我們的資料夾已經有資料庫在跑（例如上一個視窗正在關閉）：等它結束，絕不另開第二份
+            if not self._wait_datadir_free(90):
+                if listening(self.st.host, self.st.port) and self._can_login():
+                    return
+                raise RuntimeError("專案彙整資料庫還在執行中（可能是上一個視窗還沒完全關閉）。"
+                                   "請等半分鐘再開，或重新開機後再試。")
+        if listening(self.st.host, self.st.port):
+            if self._can_login():
+                return
             for p in range(DEFAULT_SCAN_START, DEFAULT_SCAN_START + 80):   # 連接埠被別的程式佔走 → 換一個
                 if not listening(self.st.host, p):
                     self.st.port = p
@@ -177,3 +187,63 @@ class LocalDatabaseServer:
 
 
 DEFAULT_SCAN_START = 3438
+
+
+def _process_image(pid, not_after=None):
+    """程式的執行檔名稱（小寫）；不存在回傳空字串。
+    not_after：pid 檔的修改時間；程式比它晚啟動，代表 pid 檔是舊的（編號被別的程式重複使用），也回傳空字串。"""
+    if pid <= 0:
+        return ""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ""
+        try:
+            code = wintypes.DWORD()
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value != 259:   # 259＝還在執行
+                return ""
+            if not_after is not None:
+                ft = [wintypes.FILETIME() for _ in range(4)]
+                if k32.GetProcessTimes(h, *[ctypes.byref(x) for x in ft]):
+                    created = ((ft[0].dwHighDateTime << 32) + ft[0].dwLowDateTime) / 1e7 - 11644473600
+                    if created > not_after + 5:
+                        return ""
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return ""
+            return os.path.basename(buf.value).lower()
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return ""
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=5).stdout
+        return os.path.basename(out.strip()).lower()
+    except Exception:
+        return "mariadbd"                                # 查不到名稱時保守當作還在用
+
+
+def datadir_server_pids(datadir):
+    """資料夾裡的 *.pid 檔對應、而且還在執行的 mariadbd／mysqld 程式編號。"""
+    out = []
+    try:
+        names = [n for n in os.listdir(datadir) if n.lower().endswith(".pid")]
+    except OSError:
+        return out
+    for n in names:
+        path = os.path.join(datadir, n)
+        try:
+            with open(path, encoding="ascii", errors="ignore") as f:
+                pid = int((f.read().strip() or "0").split()[0])
+            mtime = os.path.getmtime(path)
+        except (OSError, ValueError, IndexError):
+            continue
+        if _process_image(pid, mtime).startswith(("mariadbd", "mysqld")):
+            out.append(pid)
+    return out

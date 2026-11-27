@@ -127,6 +127,11 @@ class App:
     def _boot(self):
         try:
             log.info("boot mode=%s port=%s bin=%s", self.st.mode, self.st.port, self.st.mariadb_bin)
+            try:
+                from .. import single
+                log.info("instance lock: %s", single.state)
+            except Exception:
+                pass
             if self.st.mode == "embedded":
                 self.server = LocalDatabaseServer(self.st)
                 self.server.start()

@@ -13,6 +13,7 @@ from . import APP_NAME
 from .settings import data_dir
 
 _handle = None          # 程式結束前一直開著（作業系統在程式結束時自動解鎖）
+state = "not-checked"   # 寫進 zp.log，事後查得到這次開啟有沒有拿到鎖
 
 
 def _try_lock(f):
@@ -29,14 +30,30 @@ def _try_lock(f):
         return False
 
 
+def trace(msg):
+    """啟動紀錄（startup.log，只留最後 200 行）：事後查得到每次開啟有沒有拿到鎖。失敗不影響程式。"""
+    try:
+        p = os.path.join(data_dir(), "startup.log")
+        lines = []
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()[-199:]
+        lines.append("%s pid=%d %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), msg))
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
 def acquire(wait=10.0, path=None):
     """拿到鎖回傳 True；別的專案彙整開著（等了 wait 秒仍拿不到）回傳 False。"""
-    global _handle
+    global _handle, state
     path = path or os.path.join(data_dir(), "instance.lock")
     f = open(path, "a+")
     t0 = time.time()
     while True:
         if _try_lock(f):
+            state = "acquired pid=%d after %.1fs path=%s" % (os.getpid(), time.time() - t0, path)
             f.seek(0)
             f.truncate()
             f.write(str(os.getpid()))
@@ -45,6 +62,7 @@ def acquire(wait=10.0, path=None):
             return True
         if time.time() - t0 >= wait:
             f.close()
+            state = "busy"
             return False
         time.sleep(0.5)
 
