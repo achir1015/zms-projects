@@ -319,7 +319,7 @@ body.admin .catbtn{display:inline-flex}
     const ps = D.projects, n = f => ps.filter(p => has(p, f)).length;
     const items = [["專案", ps.length], ["有發佈版本", n("rel")], ["App Store", n("apple")], ["Google Play", n("play")],
                    ["有影片", n("videos")], ["有線上版", n("live")], ["分類", D.categories.length]];
-    if (VIEWS) items.push(["瀏覽人次", VIEWS]);
+    if (VIEWS) items.splice(1, 0, ["瀏覽人次", VIEWS]);
     $("kpis").innerHTML = items.map(([t, v]) => `<div class="kpi"><b>${v}</b><span>${t}</span></div>`).join("");
   }
 
