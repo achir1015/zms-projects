@@ -26,5 +26,6 @@ web.log
 
 .claude/
 docs/*.png
+!docs/og-cover.png
 !docs/icon.png
 /build-profile/
